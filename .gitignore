@@ -11,3 +11,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local API keys (Do NOT commit your secret API keys)
+notes/api-keys.txt
