@@ -1,10 +1,11 @@
+import json
 import logging
 import typer
 from typing import List, Optional
 import httpx
 import time
 import random
-import json  # 用于 JSONDecodeError 类型识别
+from .parser import parse_weather
 
 # Configure logging (default level INFO). Levels: DEBUG < INFO < WARNING < ERROR < CRITICAL
 logging.basicConfig(
@@ -62,11 +63,6 @@ def get(cities: Optional[List[str]] = typer.Argument(None, help="多个位置城
             continue
             
 
-class CityNotFoundError(Exception):
-    """业务错误：城市不存在"""
-
-class NetworkError(Exception):
-    """网络/服务器临时错误，已达到重试上限"""
 
 def fetch_weather_sync(city: str, timeout: float = 5.0, retries: int = 2, retry_delay: float = 1.0) -> dict:
     """
@@ -104,32 +100,23 @@ def fetch_weather_sync(city: str, timeout: float = 5.0, retries: int = 2, retry_
                 # 等待并重试，添加少量抖动避免洪峰
                 time.sleep(retry_delay + random.uniform(0, 1))
                 continue
-
-            # 非错误状态码（通常 2xx），尝试解析 JSON
             try:
                 data = resp.json()
-            except json.JSONDecodeError as exc:
-                # 如果响应不是 JSON，可能是 wttr 返回一个 HTML 错误页面（某些无效城市或服务返回）
+            except ValueError as exc:
                 text = resp.text.lower()
-                # 用一些启发式关键词判断是“城市不存在”的页面，若匹配则当作 CityNotFoundError
                 if any(keyword in text for keyword in ("unknown location", "not found", "unable to find", "sorry", "no city")):
-                    logger.info("请求 %s 返回非 JSON 且内容表明未知位置 -> 视为城市不存在", city)
-                    raise CityNotFoundError("城市不存在（响应内容）")
-                # 否则，把 JSON 解析错误视为不可重试解析错误
-                logger.error("解析 %s 的响应为 JSON 失败：%s", city, exc)
+                    raise CityNotFoundError("城市不存在（响应内容）") from exc
                 raise RuntimeError("解析响应为 JSON 时出错") from exc
 
-            # 成功解析 JSON，提取常用字段并返回
+            temp_c = parse_weather(json.dumps(data))
+            feels_like = None
             current = data.get("current_condition") or []
             if current and isinstance(current, list):
                 item = current[0]
-                temp_c = item.get("temp_C")
                 feels_like = item.get("FeelsLikeC")
-            else:
-                temp_c = None
-                feels_like = None
 
             return {"city": city, "temp_C": temp_c, "feels_like_C": feels_like, "raw": data}
+
 
         except CityNotFoundError:
             # 业务错误，不重试，直接向上抛（让调用方跳过）
@@ -155,6 +142,7 @@ def fetch_weather_sync(city: str, timeout: float = 5.0, retries: int = 2, retry_
     if isinstance(last_exc, Exception):
         raise RuntimeError(f"请求 {city} 失败: {last_exc}") from last_exc
     raise RuntimeError("未知错误")
+
 
 
 
