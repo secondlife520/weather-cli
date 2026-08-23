@@ -31,44 +31,66 @@ def main(debug: bool = typer.Option(False, "--debug", help="Enable debug logging
 
 @app.command()
 def get(cities: Optional[List[str]] = typer.Argument(None, help="多个位置城市")):
-    """查询天气"""
+    """查询天气（并发，整体超时 10 秒）
+
+    说明：命令函数保持同步以兼容 Typer/Click 的调用方式；实际查询在内部并发执行。
+    总耗时（所有城市）被限制为 10 秒，超时的任务会被取消并标记为跳过。
+    """
     logger.debug("entered get(), cities=%s", cities)
-    # Typer/Click performs argument parsing before calling this function.
-    # If `cities` was required (Argument(...)) and not provided, Click would exit
-    # before this function runs, so a try/except inside the function cannot catch
-    # that. To provide a friendly message instead of a hard parsing error,
-    # accept an optional value and validate at runtime here.
     if not cities:
-        # Friendly prompt when nothing was provided
         typer.secho("请输入城市列表", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
 
-    for city in cities:
+    total_timeout = 10.0  # seconds (总耗时限制)
+
+    async def _fetch_and_handle(city: str):
         try:
             logger.info("查询 %s 的天气（开始）", city)
-            weather_data = asyncio.run(fetch_weather(city))
+            weather_data = await fetch_weather(city)
             print(f"{city} 的温度是：{weather_data['temp_C']}度")
             logger.info("查询 %s 的天气（结束）", city)
+            return (city, "ok")
         except DataValidationError as e:
             logger.error("天气数据校验失败（%s）: %s", city, e)
             typer.secho(f"{city}：数据异常，请稍后重试。", fg=typer.colors.RED, err=True)
-            continue
-
+            return (city, "data_error")
         except CityNotFoundError:
-            # 业务：城市不存在 -> 跳过
             typer.secho(f"{city}：城市不存在，跳过。", fg=typer.colors.YELLOW)
-            continue
-
+            return (city, "not_found")
         except NetworkError as e:
-            # 网络/服务器短暂故障 -> 重试结束后仍失败，按要求跳过
             typer.secho(f"{city}：网络/服务器错误，已重试达上限，跳过。原因: {e}", fg=typer.colors.RED, err=True)
-            continue
-
+            return (city, "network_error")
         except Exception as e:
-            # 其它未预期错误，记录并跳过（不要退出整个 CLI）
             logger.exception("查询 %s 时发生未预期错误", city)
             typer.secho(f"{city}：查询时遇到错误（跳过）：{e}", fg=typer.colors.RED, err=True)
-            continue
+            return (city, "other_error")
+
+    async def _run_all():
+        tasks = {asyncio.create_task(_fetch_and_handle(city)): city for city in cities}
+        done, pending = await asyncio.wait(tasks.keys(), timeout=total_timeout)
+
+        # 处理已完成
+        for fut in done:
+            try:
+                fut.result()
+            except Exception:
+                # 已在 _fetch_and_handle 内捕获并记录，忽略这里的异常
+                pass
+
+        # 取消未完成任务并报告超时
+        if pending:
+            for p in pending:
+                p.cancel()
+            pending_cities = [tasks[p] for p in pending]
+            for city in pending_cities:
+                typer.secho(f"{city}：请求超时，已跳过。", fg=typer.colors.RED, err=True)
+
+    try:
+        asyncio.run(_run_all())
+    except Exception as e:
+        # asyncio.run 可能抛出 CancellationError/TimeoutError 等；记录并友好提示
+        logger.exception("运行天气查询时发生错误: %s", e)
+        typer.secho("执行过程中发生错误，请稍后重试。", fg=typer.colors.RED, err=True)
 
 
 
