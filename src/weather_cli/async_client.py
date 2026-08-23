@@ -1,11 +1,16 @@
 import asyncio
 import json
+import logging
 import random
 from urllib.parse import quote
 
 import httpx
+from pydantic import ValidationError
 
+from .models import DataValidationError, WeatherResponse
 from .parser import parse_weather
+
+logger = logging.getLogger(__name__)
 
 
 class CityNotFoundError(Exception):
@@ -57,15 +62,48 @@ async def fetch_weather(
                     raise CityNotFoundError(f"{city}: location not found (non-json response)")
                 raise RuntimeError(f"{city}: response is not valid JSON")
 
-            # parse_weather accepts JSON text, so convert dict back to JSON text
             temp_c = parse_weather(json.dumps(data))
             current = data.get("current_condition") or []
             feels_like = None
+            condition = ""
+            wind_speed = 0.0
+            timestamp = ""
+
             if current and isinstance(current, list):
                 item = current[0]
                 feels_like = item.get("FeelsLikeC")
+                desc_list = item.get("weatherDesc") or []
+                if desc_list and isinstance(desc_list, list):
+                    condition = desc_list[0].get("value", "")
+                try:
+                    wind_speed = float(item.get("windspeedKmph") or 0)
+                except Exception:
+                    try:
+                        wind_speed = float(item.get("windspeedMiles") or 0)
+                    except Exception:
+                        wind_speed = 0.0
+                timestamp = item.get("localObsDateTime") or ""
 
-            return {"city": city, "temp_C": temp_c, "feels_like_C": feels_like, "raw": data}
+            payload = {
+                "city": city,
+                "temperature": float(temp_c),
+                "condition": condition,
+                "wind_speed": float(wind_speed),
+                "timestamp": timestamp,
+            }
+
+            try:
+                validated = WeatherResponse.model_validate(payload)
+            except ValidationError as exc:
+                logger.error("天气数据校验失败: %s", exc, exc_info=True)
+                raise DataValidationError("数据异常，请稍后重试") from exc
+
+            return {
+                "city": validated.city,
+                "temp_C": validated.temperature,
+                "feels_like_C": feels_like,
+                "raw": data,
+            }
 
         except httpx.RequestError as exc:
             if attempt >= max_attempts:
@@ -73,7 +111,7 @@ async def fetch_weather(
             delay = base_delay * (2 ** (attempt - 1)) + random.uniform(0, 1)
             await asyncio.sleep(delay)
             continue
-        except (CityNotFoundError, NetworkError):
+        except (CityNotFoundError, NetworkError, DataValidationError):
             raise
         except Exception:
             raise

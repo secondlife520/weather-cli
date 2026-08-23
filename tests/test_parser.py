@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from weather_cli.models import DataValidationError
 from weather_cli.parser import parse_weather
 
 
@@ -20,19 +21,21 @@ def test_parse_weather_valid(payload, expected):
 
 
 @pytest.mark.parametrize(
-    "payload, error_pattern",
+    "payload, exc_type, error_pattern",
     [
-        ({"current_condition": [{}]}, "Missing temp_C"),
-        ({"current_condition": [{"temp_C": "abc"}]}, "temp_C must be a number"),
-        ({}, "Missing current_condition"),
-        ([], "JSON root must be an object"),
-        ("not valid json", "Invalid JSON"),
+        ({"current_condition": [{}]}, ValueError, "Missing temp_C"),
+        ({"current_condition": [{"temp_C": "abc"}]}, DataValidationError, "Invalid weather data"),
+        ({"current_condition": [{"temp_C": 100}]}, DataValidationError, "Invalid weather data"),
+        ({"current_condition": [{"temp_C": -100}]}, DataValidationError, "Invalid weather data"),
+        ({}, ValueError, "Missing current_condition"),
+        ([], ValueError, "JSON root must be an object"),
+        ("not valid json", ValueError, "Invalid JSON"),
     ],
 )
-def test_parse_weather_invalid(payload, error_pattern):
+def test_parse_weather_invalid(payload, exc_type, error_pattern):
     if isinstance(payload, str):
-        with pytest.raises(ValueError, match=error_pattern):
+        with pytest.raises(exc_type, match=error_pattern):
             parse_weather(payload)
     else:
-        with pytest.raises(ValueError, match=error_pattern):
+        with pytest.raises(exc_type, match=error_pattern):
             parse_weather(json.dumps(payload))

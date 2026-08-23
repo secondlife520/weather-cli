@@ -1,12 +1,14 @@
 import httpx
 import pytest
 
-from weather_cli.main import fetch_weather_sync
+from weather_cli.async_client import fetch_weather
 
 
-def test_get_weather_ok(monkeypatch):
+@pytest.mark.anyio
+async def test_get_weather_ok():
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url == "https://wttr.in/beijing?format=j1"
+        # The request.url when using AsyncClient with params becomes a URL object string
+        assert str(request.url).startswith("https://wttr.in/beijing")
         payload = {
             "current_condition": [
                 {
@@ -19,14 +21,23 @@ def test_get_weather_ok(monkeypatch):
 
     transport = httpx.MockTransport(handler)
 
-    # 关键：强制让 httpx.get() 使用这个 transport
-    # 这里假设你在代码里使用的是 httpx.Client()
-    # 如果你的实现里是 httpx.get(...)，则需要 monkeypatch httpx.get
-    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: httpx.Client(transport=transport).get(*args, **kwargs))
+    class PatchedAsyncClient(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = transport
+            super().__init__(*args, **kwargs)
 
-    result = fetch_weather_sync("beijing")
+        async def get(self, url, *args, **kwargs):
+            req = httpx.Request("GET", url, params=kwargs.get("params"), headers=kwargs.get("headers"))
+            return await transport.handle_async_request(req)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(httpx, "AsyncClient", PatchedAsyncClient)
+    try:
+        result = await fetch_weather("beijing")
+    finally:
+        monkeypatch.undo()
 
     assert result["city"] == "beijing"
-    assert result["temp_C"] == 25  # numeric temperature expected
+    assert result["temp_C"] == 25
     assert result["feels_like_C"] == 26
     assert "raw" in result

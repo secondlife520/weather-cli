@@ -1,4 +1,9 @@
 import json
+from typing import Any
+
+from pydantic import BaseModel, Field, ValidationError
+
+from .models import DataValidationError
 
 
 class CityNotFoundError(Exception):
@@ -9,30 +14,41 @@ class NetworkError(Exception):
     """网络/服务器临时错误，已达到重试上限。"""
 
 
+class _CurrentConditionModel(BaseModel):
+    """用于对 wttr.in current_condition[0] 做局部校验的轻量模型。
+
+    只校验 temp_C 字段（允许字符串数字被 coerced 为 float），并约束温度范围。
+    """
+
+    temp_C: float = Field(..., ge=-50, le=60)
+
+
 def parse_weather(json_str: str) -> float:
-    """Parse wttr.in JSON text and return current temperature in Celsius.
+    """解析 wttr.in 的 JSON 文本并返回当前温度（摄氏度，float）。
 
-    Expected format:
-      {"current_condition": [{"temp_C": 25}]}
-
-    wttr.in sometimes returns numeric strings like "25" rather than 25, so we
-    accept both int/float and numeric strings.
+    行为：
+    - 解析 JSON
+    - 取 current_condition[0].temp_C
+    - 采用 pydantic 进行类型/范围校验
+    - 校验成功：返回 float
+    - 校验失败：抛出 DataValidationError（业务错误，不让程序崩掉）
     """
     if not isinstance(json_str, str):
         raise TypeError("json_str must be a JSON text string")
 
     try:
-        data = json.loads(json_str)
+        data: Any = json.loads(json_str)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON: {exc.msg}") from exc
 
     if not isinstance(data, dict):
         raise ValueError("JSON root must be an object")
 
-    current = data.get("current_condition")
-    if current is None:
+    if "current_condition" not in data:
         raise ValueError("Missing current_condition")
-    if not isinstance(current, list) or not current:
+
+    current = data.get("current_condition")
+    if not current or not isinstance(current, list):
         raise ValueError("current_condition must be a non-empty list")
 
     first = current[0]
@@ -42,16 +58,11 @@ def parse_weather(json_str: str) -> float:
     if "temp_C" not in first:
         raise ValueError("Missing temp_C")
 
-    temp = first["temp_C"]
-    if isinstance(temp, bool):
-        raise ValueError("temp_C must be a number")
+    temp_raw = first["temp_C"]
 
-    if isinstance(temp, str):
-        try:
-            temp = float(temp)
-        except ValueError as exc:
-            raise ValueError("temp_C must be a number") from exc
-    elif not isinstance(temp, (int, float)):
-        raise ValueError("temp_C must be a number")
+    try:
+        validated = _CurrentConditionModel.model_validate({"temp_C": temp_raw})
+    except ValidationError as exc:
+        raise DataValidationError(f"Invalid weather data: {exc}") from exc
 
-    return float(temp)
+    return float(validated.temp_C)
